@@ -1,59 +1,66 @@
-using System.Collections.Concurrent;
-using System.Text.RegularExpressions;
+using Microsoft.EntityFrameworkCore;
+using VehicleTracking;
 
 var builder = WebApplication.CreateBuilder(args);
+var sqlServer = builder.Configuration["VEHICLE_SQLSERVER_CONNECTION"];
+builder.Services.AddDbContext<VehicleDbContext>(options =>
+{
+    if (string.IsNullOrWhiteSpace(sqlServer))
+        options.UseSqlite("Data Source=vehicle-demo.db");
+    else
+        options.UseSqlServer(sqlServer);
+});
+var redis = builder.Configuration["REDIS_CONNECTION"];
+if (string.IsNullOrWhiteSpace(redis))
+    builder.Services.AddDistributedMemoryCache();
+else
+    builder.Services.AddStackExchangeRedisCache(options => options.Configuration = redis);
+builder.Services.AddScoped<PositionService>();
+builder.Services.AddGrpc();
+
 var app = builder.Build();
-var positions = new ConcurrentDictionary<string, ConcurrentQueue<Position>>(
-    StringComparer.OrdinalIgnoreCase);
-
-app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
-app.MapPost("/api/positions", (CreatePosition request) =>
+using (var scope = app.Services.CreateScope())
 {
-    var vehicleId = request.VehicleId?.Trim().ToUpperInvariant() ?? "";
-    if (!Regex.IsMatch(vehicleId, "^[A-Z0-9-]{3,32}$") ||
-        !double.IsFinite(request.Latitude) || !double.IsFinite(request.Longitude) ||
-        request.Latitude is < -90 or > 90 || request.Longitude is < -180 or > 180 ||
-        request.RecordedAt > DateTimeOffset.UtcNow.AddMinutes(5))
-        return Results.BadRequest(new { error = "Invalid vehicle ID, coordinates, or timestamp." });
+    var database = scope.ServiceProvider.GetRequiredService<VehicleDbContext>();
+    if (database.Database.IsSqlite()) database.Database.EnsureCreated();
+}
 
-    var item = new Position(Guid.NewGuid(), vehicleId, request.Latitude,
-        request.Longitude, request.RecordedAt);
-    positions.GetOrAdd(vehicleId, _ => new ConcurrentQueue<Position>()).Enqueue(item);
-    return Results.Created($"/api/vehicles/{vehicleId}/latest", item);
-});
+app.MapGet("/health", () => Results.Ok(new { status = "ok", storage =
+    string.IsNullOrWhiteSpace(sqlServer) ? "sqlite" : "sql-server",
+    cache = string.IsNullOrWhiteSpace(redis) ? "memory" : "redis" }));
 
-app.MapGet("/api/vehicles/{id}/latest", (string id) =>
+app.MapPost("/api/positions", async (PositionInput input, PositionService service,
+    CancellationToken cancellationToken) =>
 {
-    if (!positions.TryGetValue(id, out var queue) || queue.IsEmpty) return Results.NotFound();
-    return Results.Ok(queue.OrderByDescending(x => x.RecordedAt).First());
-});
-
-app.MapGet("/api/vehicles/{id}/history", (string id) =>
-{
-    if (!positions.TryGetValue(id, out var queue)) return Results.NotFound();
-    return Results.Ok(queue.OrderByDescending(x => x.RecordedAt).Take(100));
-});
-
-app.MapGet("/api/fleet/summary", (int? staleMinutes) =>
-{
-    var threshold = staleMinutes ?? 15;
-    if (threshold is < 1 or > 1440)
-        return Results.BadRequest(new { error = "staleMinutes must be between 1 and 1440." });
-    var now = DateTimeOffset.UtcNow;
-    var latest = positions.Select(pair => pair.Value.OrderByDescending(x => x.RecordedAt).First())
-        .ToArray();
-    return Results.Ok(new
+    try
     {
-        vehicles = latest.Length,
-        current = latest.Count(x => now - x.RecordedAt <= TimeSpan.FromMinutes(threshold)),
-        stale = latest.Count(x => now - x.RecordedAt > TimeSpan.FromMinutes(threshold)),
-        lastPositions = latest
-    });
+        var result = await service.Ingest(input, cancellationToken);
+        return result.Created
+            ? Results.Created($"/api/vehicles/{result.Position.VehicleId}/latest", result)
+            : Results.Ok(result);
+    }
+    catch (ArgumentException error) { return Results.BadRequest(new { error = error.Message }); }
+    catch (PositionConflictException error) { return Results.Conflict(new { error = error.Message }); }
 });
 
-app.Run();
+app.MapGet("/api/vehicles/{id}/latest", async (string id, PositionService service,
+    CancellationToken cancellationToken) =>
+{
+    var position = await service.Latest(id, cancellationToken);
+    return position is null ? Results.NotFound() : Results.Ok(position);
+});
 
-record CreatePosition(string? VehicleId, double Latitude, double Longitude,
-    DateTimeOffset RecordedAt);
-record Position(Guid Id, string VehicleId, double Latitude, double Longitude,
-    DateTimeOffset RecordedAt);
+app.MapGet("/api/vehicles/{id}/history", async (string id, PositionService service,
+    CancellationToken cancellationToken) =>
+    Results.Ok(await service.History(id, cancellationToken)));
+
+app.MapGet("/api/fleet/summary", async (int? staleMinutes, PositionService service,
+    CancellationToken cancellationToken) =>
+{
+    if (staleMinutes is < 1 or > 1440)
+        return Results.BadRequest(new { error = "staleMinutes must be between 1 and 1440." });
+    return Results.Ok(await service.Summary(staleMinutes ?? 15, cancellationToken));
+});
+
+app.MapGrpcService<PositionQueryService>();
+app.Run();

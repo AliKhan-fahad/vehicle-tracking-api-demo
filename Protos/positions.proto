@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+option csharp_namespace = "VehicleTracking.Grpc";
+package vehicletracking;
+
+service PositionQuery {
+  rpc GetLatest (LatestRequest) returns (LatestReply);
+}
+
+message LatestRequest { string vehicle_id = 1; }
+message LatestReply {
+  bool found = 1;
+  string vehicle_id = 2;
+  double latitude = 3;
+  double longitude = 4;
+  string recorded_at = 5;
+  string provider = 6;
+}
